@@ -4,159 +4,80 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Mixed In AI is an Electron desktop application for DJs that combines AI-powered audio analysis (Python backend) with a React frontend. It detects musical properties (BPM, key, energy, cue points), manages DJ libraries, and helps plan harmonically compatible sets.
+Mixed In AI is an Electron desktop app for DJs: a React renderer plus a Python analysis backend that detects BPM, key, energy and cue points, manages a track library, and plans harmonically compatible sets.
 
 ## Commands
 
-### Development
 ```bash
-npm install                       # Install Node dependencies
-pip install -r requirements.txt   # Install Python dependencies
-npm run dev                       # Dev mode: webpack watch + electron with live reload
-npm start                         # Build + launch electron app
-```
-
-### Building
-```bash
-npm run build            # Webpack production build → dist/bundle.js
-npm run dist:mac         # Build macOS app
-npm run dist:win         # Build Windows app
-npm run dist:linux       # Build Linux app
+npm install                        # also runs electron-builder install-app-deps
+pip install -r requirements.txt    # a venv/ at the repo root is used locally
+npm start                          # production webpack build, then electron
+npm run dev                        # npm start + webpack --watch concurrently (reload the window manually)
+npm run build                      # webpack → dist/
+npm run dist:mac | dist:win | dist:linux   # electron-builder → release/
 ```
 
 ### Testing
+
+No test runner (pytest is not installed in `venv/`) and no linter or formatter. Tests are standalone scripts:
+
 ```bash
-python test_analyzer.py                       # Unit test analyzer with generated sine wave
-python test_harmonic_mixing.py                # Harmonic mixing tests
-python test_exports_cli.py                    # Export format tests
-python test_stems_cli.py                      # Stem separation tests
-python src/backend/tools/test_mix_scorecard.py  # Mix quality scoring tests
+venv/bin/python test_harmonic_mixing.py
+venv/bin/python test_batch_isolation.py
+venv/bin/python test_analyzer_stage.py
+venv/bin/python src/backend/tools/test_mix_scorecard.py
+venv/bin/python src/backend/test_analyzer.py    # generates a sine wave and analyzes it
+venv/bin/python test_stems_cli.py
+venv/bin/python test_exports_cli.py             # hardcodes an old repo path (~/Downloads/MixedInKey); fix before trusting
+
+# single test function
+venv/bin/python -c "import test_harmonic_mixing as t; t.test_energy_analysis()"
 ```
 
-No test runner or lint configuration exists — tests are standalone Python scripts run individually.
+### Environment variables
 
-### Environment Variables
-- `MIXEDIN_PYTHON`: Override Python interpreter path
-- `ANALYSIS_TIMEOUT_MS`: Analysis timeout (default 180000ms)
-- `QUICK_ANALYSIS_TIMEOUT_MS`: Quick analysis timeout (default 30000ms)
-- `BATCH_ANALYSIS_TIMEOUT_MS`: Batch analysis timeout (default 600000ms)
-- `DEBUG`: Enable verbose logging
+- `MIXEDIN_PYTHON`: override the interpreter main.js discovers
+- `ANALYSIS_TIMEOUT_MS` (180000), `QUICK_ANALYSIS_TIMEOUT_MS` (30000), `BATCH_ANALYSIS_TIMEOUT_MS` (600000)
 
 ## Architecture
 
-### Three-Layer Structure
-
 ```
-┌─────────────────────────────────────────────────────┐
-│  React UI (src/renderer/)                           │
-│  - App.jsx orchestrates views and state             │
-│  - Views: analyze, library, dj-mix, set-planner     │
-└─────────────────────────────────────────────────────┘
-         ↕ IPC via electronAPI (context bridge)
-┌─────────────────────────────────────────────────────┐
-│  Electron Main Process (src/main.js)                │
-│  - Spawns Python subprocess for analysis            │
-│  - Handles file dialogs, exports, IPC routing       │
-│  - Builds Rekordbox XML in-process                  │
-└─────────────────────────────────────────────────────┘
-         ↕ Subprocess (JSON on stdout, progress on stderr)
-┌─────────────────────────────────────────────────────┐
-│  Python Backend (src/backend/)                      │
-│  - analyzer.py: main entry, cache management        │
-│  - pipeline/: 7-stage modular analysis              │
-│  - tools/: DJ utilities, export formats             │
-└─────────────────────────────────────────────────────┘
+React (src/renderer/) ⇄ window.electronAPI (src/preload.js) ⇄ src/main.js ⇄ python subprocess (src/backend/)
 ```
 
-### IPC Protocol
+- Python contract: **stdout is only the final JSON**; logs and batch progress (`{type:'progress', current, total, file}`) go to stderr. A stray `print` breaks parsing.
+- main.js sets thread-limit env vars (`OMP_NUM_THREADS=1` etc.) on analysis subprocesses to avoid native threading conflicts.
+- CLIs spawned by main.js: `analyzer.py <path> [--quick]`, `batch_analyzer.py <paths...>`, `export_manager.py <serato|traktor>`, `stems/separator.py` (Demucs). Rekordbox XML is the exception: built in JS inside main.js.
+- Packaging: `src/backend` is copied to `resources/backend` (`extraResources`). The analyzer scripts have fallback path resolution for this; the export and stems handlers build `../src/backend/...` paths, so check them in a packaged build.
 
-Python subprocesses communicate via stdio:
-- **stdout**: Final JSON result (parsed by main.js)
-- **stderr**: Logging and progress updates (JSON lines for batch: `{type: 'progress', current, total, file}`)
+### Analysis flow
 
-Main.js sets subprocess env vars: `OPENBLAS_NUM_THREADS=1`, `OMP_NUM_THREADS=1`, `PYTHONUNBUFFERED=1`, `PYTHONIOENCODING=utf-8`, `NUMBA_NUM_THREADS=1` to avoid threading conflicts and ensure clean output.
+`AudioAnalyzer.analyze_audio()` (`analyzer.py`, ~3600 lines) loads audio, precomputes shared features (HPSS, STFT), runs `CuePipeline`, merges pipeline cues with its own, adds energy/structure/mix scorecard, and returns the JSON.
 
-Key IPC channels:
-- `analyze-audio-file` — spawns `analyzer.py <path>`, full analysis
-- `analyze-audio-file-quick` — spawns `analyzer.py <path> --quick`, BPM/key only
-- `analyze-audio-files-batch` — spawns `batch_analyzer.py <paths...>`, parallel with progress
-- `select-audio-files` — Electron file dialog (mp3, wav, flac, aiff, m4a)
-- `export-rekordbox-xml` — builds XML in-process (not Python)
-- `export-serato`, `export-traktor`, `export-set-plan-serato`, `export-set-plan-traktor`
-- `separate-stems` — spawns `stems/separator.py`
+- **It writes tags (key, BPM, energy, cues) into the user's audio file** via `tools/id3_tagger.py`. Run it on copies when experimenting.
+- `CuePipeline` (`pipeline/pipeline.py`) runs its stages **in parallel** on a thread pool (autocue, aubio, pyaudio, analyzer, chorus_hook, bridge_energy_gap, structure), then merges, filters, beat/bar-snaps and de-duplicates (BPM-adaptive spacing, 3–10s), and finally runs `HotCueStage` (up to 8 hot cues, 6s spacing).
+- `AnalyzerStage` calls back into `analyze_audio()` on its own `AudioAnalyzer` with `run_pipeline = False` to stop recursion, so each track gets a second analysis pass. `analyzer.py` and `pipeline/` import each other: keep the stage's `from analyzer import ...` inside `__init__`.
+- `analyze_audio()` stores per-track state on the instance (`self._features`); batch creates one `AudioAnalyzer` per file.
+- `cue_points` is the field the UI and exporters read (`cues` is an alias); `hotcues` is separate.
 
-### Python Backend (`src/backend/`)
+### Caching
 
-- **analyzer.py**: Main entry point. `AudioAnalyzer` class with `analyze_audio()` (full) and `analyze_quick()` (BPM/key only). CLI: `python analyzer.py <file_path> [--quick]`
-- **CacheManager**: SQLite at `~/.mixed_in_ai_cache.db` with WAL mode, mtime-based invalidation, waveform stored as binary BLOBs via struct.pack
-- **pipeline/**: CuePipeline runs 7 stages sequentially:
-  1. AubioStage (BPM/beat grid) → 2. PyAudioStage (onset detection) → 3. AnalyzerStage (key detection via Krumhansl-Schmuckler) → 4. ChorusHookStage (vocal peaks) → 5. BridgeEnergyGapStage (energy drops) → 6. AutoCueStage (beat snapping) → 7. HotCueStage (A-E cue selection)
-- **batch_analyzer.py**: Parallel processing via ThreadPoolExecutor, progress on stderr, results on stdout
-- **tools/**: harmonic_mixing.py, energy_analysis.py, export_serato.py, export_traktor.py, id3_tagger.py
-- **stems/separator.py**: Demucs integration for stem separation
+`CacheManager` (SQLite, `~/.mixed_in_ai_cache.db`, mtime-invalidated, waveform as a BLOB) is used **only by batch analysis** (`analyze_batch_parallel`). Single-file analysis always recomputes. There is no algorithm version in the key, so after changing analysis logic delete the DB or batch runs return stale results. Entries without `rgb_waveform_data` are treated as misses.
 
-### Data Flow
+### Frontend
 
-```
-UI drops files → electronAPI.analyzeAudioFile[sBatch]() → IPC → main.js spawns python
-→ CacheManager check (mtime) → CuePipeline runs 7 stages → JSON stdout → main.js parses
-→ returns to renderer → addToLibrary() → setState + debounced localStorage save (2s)
-```
+- `App.jsx` (~60KB) holds nearly all state and switches `currentView` (`analyze`, `set-planner`, `library`, `dj-mix`, `settings`).
+- The library lives in localStorage (`analyzedTracks`, 2s debounced save plus save on unload). Hot cues and loops are stored separately by `cuePersistence.js`.
+- Set planning weights are in `setPlanner.js` (key .55, energy target .2, energy delta .15, BPM .1).
+- Playback and effects go through `audioEngine.js` (Web Audio).
+- Several components in `src/renderer/` are not imported anywhere (e.g. `StemsPanel`, `EffectRack`, `MixerControls`, `StackedWaveformView`). Check a component is mounted before editing it.
 
-### Frontend State Model (`src/renderer/App.jsx`)
+## Adding features
 
-App.jsx is the central state controller (~62KB). Key state:
-- `currentView`: `'analyze' | 'set-planner' | 'library' | 'dj-mix' | 'settings'`
-- `analyzedTracks`: Array of `{id, file, analysis, addedAt, rating, notes, tags}` — persisted to localStorage with 2s debounce + emergency save on beforeunload
-- `analysis` / `analysisSet`: Single/batch analysis results
-- `setPlan`: Output from `setPlanner.js` algorithm
-- `analysisQuality`: `'quick' | 'full'` — persisted to localStorage
-- `theme`: `'dark' | 'light'` — persisted to localStorage
-
-### Key Frontend Components
-
-- `LibraryTable.jsx`: Virtualized track list using react-window FixedSizeList
-- `DJMixView.jsx` / `DJDeck.jsx`: Dual-deck interface with waveforms, hot cues, loops
-- `MixerPanel.jsx`: Crossfader, EQ (3-band), filters, effects, loops, hot cue pads
-- `audioEngine.js`: Web Audio API playback engine with effects chain (reverb, delay, EQ, filters)
-- `SetPlannerView.jsx` / `setPlanner.js`: Set planning with scoring (harmonic 55%, energy 20%, smoothness 15%, BPM 10%)
-- `CamelotWheel.jsx`: Interactive Camelot wheel visualization for harmonic mixing
-- `SmartSuggestions.jsx` / `trackSuggestions.js`: Next-track recommendation engine
-- `cuePersistence.js`: localStorage persistence for hot cues and loops per track (keyed by path hash)
-
-### Key Backend Algorithms
-
-- **Hot Cue Selection** (hotcue_stage.py): Priority order drop > outro > chorus > bridge > intro > vocal, 5 max cues, 6-second minimum spacing
-- **Harmonic Mixing** (harmonic_mixing.py): Camelot wheel compatibility with 8 mixing techniques
-- **Energy Analysis**: Multi-band breakdown (sub-bass through treble), 1-10 scale
-- **Key Detection**: Krumhansl-Schmuckler algorithm on STFT chromagrams
-
-## Adding New Features
-
-### New DJ Software Export
-1. Create `src/backend/tools/export_<format>.py`
-2. Add IPC handler in `src/main.js`: `ipcMain.handle('export-<format>', ...)`
-3. Expose in `src/preload.js` via `contextBridge.exposeInMainWorld`
-4. Add UI trigger in relevant view
-
-### New Analysis Stage
-1. Create `src/backend/pipeline/<stage>_stage.py` extending BaseStage
-2. Implement `run(self, y, sr, metadata)` method
-3. Register in `src/backend/pipeline/pipeline.py` stage list
-4. Note: stages receive accumulated metadata from prior stages and must return updated metadata
-
-### New React Component
-1. Create `src/renderer/<ComponentName>.jsx` with functional component
-2. Create corresponding `src/renderer/<componentName>.css` for styles
-3. Import and use in parent component (typically App.jsx or a view)
+- **Export format:** `tools/export_<format>.py` → register in `export_manager.py` → `ipcMain.handle` in `main.js` → expose in `preload.js` → UI trigger.
+- **Pipeline stage:** plain class (no base class) with `run(file_path, y=None, sr=None, features=None)` returning a dict such as `{"cues": [...]}`. Stages run concurrently and cannot see each other's output. Wire it into `CuePipeline.__init__`, `run()` (submit and collect) and the merge; new cue types also need `PRIORITY_ORDER`.
 
 ## Conventions
 
-- React: Functional components with hooks, PascalCase filenames for JSX
-- Python: Type hints, docstrings, stderr for logging (stdout reserved for JSON output)
-- Console logging uses prefixes: `[MAIN]`, `[PYTHON]`, `[PRELOAD]`
-- CSS: Component-scoped files, CSS variables for theming (`--bg-primary`, `--text-primary`, etc.) defined in `theme.css`
-- Python interpreter discovery: checks `MIXEDIN_PYTHON` env → system paths → venv paths; caches result to avoid 200-500ms per-call overhead
-- Python exit codes: 0 (success), 1 (setup error), 2 (analysis failed)
-- Webpack entry: `src/renderer/index.js` → `dist/bundle.js`, target `electron-renderer`
-- No linter or formatter configured
+- Functional React components, one CSS file per component, theme variables in `theme.css`.
+- Python uses type hints and docstrings. Log prefixes: `[MAIN]`, `[PYTHON]`, `[PRELOAD]`.

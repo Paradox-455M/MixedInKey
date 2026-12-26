@@ -1,18 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, Any, List, Optional, Callable
-
-
-# Try to import the user's main analyzer class.
-# The expected name is MixedInAIAnalyzer, but we fall back to AudioAnalyzer if needed.
-try:
-    # Preferred name per instructions
-    from analyzer import MixedInAIAnalyzer  # type: ignore
-except Exception:
-    try:
-        from analyzer import AudioAnalyzer as MixedInAIAnalyzer  # type: ignore
-    except Exception:
-        MixedInAIAnalyzer = None  # type: ignore
+from typing import Dict, Any, List
 
 
 class AnalyzerStage:
@@ -23,12 +11,17 @@ class AnalyzerStage:
 
     def __init__(self) -> None:
         self.analyzer = None
-        if MixedInAIAnalyzer is not None:
-            try:
-                self.analyzer = MixedInAIAnalyzer()
-            except Exception:
-                # Defer to run() error handling
-                self.analyzer = None
+        try:
+            # Imported here, not at module level: analyzer.py imports this package,
+            # so at import time AudioAnalyzer may not be defined yet.
+            from analyzer import AudioAnalyzer
+
+            self.analyzer = AudioAnalyzer()
+            # analyze_audio must not start another cue pipeline from inside this one
+            self.analyzer.run_pipeline = False
+        except Exception:
+            # run() reports the missing analyzer
+            self.analyzer = None
 
     def _call_analyze(self, file_path: str) -> Dict[str, Any]:
         """
@@ -47,20 +40,7 @@ class AnalyzerStage:
 
     def run(self, file_path: str) -> Dict[str, Any]:
         try:
-            # Avoid recursive pipeline invocation from inside analyzer.analyze_audio
-            import os
-            prev_flag = os.environ.get("MIXEDIN_PIPELINE_ACTIVE")
-            os.environ["MIXEDIN_PIPELINE_ACTIVE"] = "1"
-            try:
-                result: Dict[str, Any] = self._call_analyze(file_path)
-            finally:
-                if prev_flag is None:
-                    try:
-                        del os.environ["MIXEDIN_PIPELINE_ACTIVE"]
-                    except Exception:
-                        pass
-                else:
-                    os.environ["MIXEDIN_PIPELINE_ACTIVE"] = prev_flag
+            result: Dict[str, Any] = self._call_analyze(file_path)
 
             # Normalize cue structure
             cues_out: List[Dict[str, Any]] = []

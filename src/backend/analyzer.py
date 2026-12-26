@@ -290,6 +290,8 @@ class AudioAnalyzer:
         self.minor_profile = [6.33, 2.68, 3.69, 5.38, 2.60, 3.67, 2.58, 4.95, 2.63, 3.71, 3.28, 3.73]
         # Per-run feature cache (populated in analyze_audio)
         self._features = None
+        # AnalyzerStage turns this off to stop analyze_audio recursing into the pipeline
+        self.run_pipeline = True
 
     def load_audio(self, file_path):
         """Load audio with industry-standard preprocessing."""
@@ -2792,9 +2794,7 @@ class AudioAnalyzer:
             
             # --- Run Modular Cue Pipeline ---
             pipeline_result = {"cues": [], "beatgrid": [], "stages": {}}
-            # Guard against recursive invocation when called from pipeline analyzer_stage
-            import os as _os_guard
-            if _CuePipeline is not None and _os_guard.environ.get("MIXEDIN_PIPELINE_ACTIVE") != "1":
+            if _CuePipeline is not None and self.run_pipeline:
                 try:
                     pipeline = _CuePipeline()
                     # Pass audio buffer AND pre-computed features to pipeline stages
@@ -3542,7 +3542,8 @@ class AudioAnalyzer:
             with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
                 # Submit all tasks
                 future_to_path = {
-                    executor.submit(self.analyze_audio, path): path 
+                    # One analyzer per file: analyze_audio keeps per-track state on the instance
+                    executor.submit(type(self)().analyze_audio, path): path
                     for path in files_to_process
                 }
                 
