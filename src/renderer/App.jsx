@@ -229,6 +229,7 @@ const App = () => {
   const [analyzedTracks, setAnalyzedTracks] = useState([]); // Library of analyzed tracks
   const [analysisQuality, setAnalysisQuality] = useState('full'); // 'quick' | 'full'
   const [theme, setTheme] = useState('dark'); // 'dark' | 'light'
+  const [tagStatus, setTagStatus] = useState('');
   const localStorageSaveTimeoutRef = useRef(null);
   const isInitialLoadRef = useRef(true);
 
@@ -528,6 +529,33 @@ const App = () => {
       }
     } catch (err) {
       setError(`Export failed: ${err.message}`);
+    }
+  };
+
+  // Write key, BPM, energy and cues into the files themselves
+  const handleWriteTags = async (items) => {
+    const tracks = items
+      .filter((item) => item.file?.path && item.analysis)
+      .map(({ file, analysis: result }) => ({
+        filePath: file.path,
+        analysis: {
+          key: result.key,
+          bpm: result.bpm,
+          energy_analysis: { energy_level: result.energy_analysis?.energy_level },
+          cue_points: result.cue_points,
+        },
+      }));
+    if (tracks.length === 0) return;
+
+    setTagStatus('Writing tags...');
+    try {
+      const results = await window.electronAPI.writeTags(tracks);
+      const failed = results.filter((result) => !result.ok).length;
+      setTagStatus(failed
+        ? `Tags written to ${results.length - failed} file(s), ${failed} failed`
+        : `Tags written to ${results.length} file(s)`);
+    } catch (err) {
+      setTagStatus(`Writing tags failed: ${err.message}`);
     }
   };
 
@@ -831,6 +859,10 @@ const App = () => {
           ) : (
             <div className="library-content">
               <p className="library-count">{analyzedTracks.length} track(s) in library</p>
+              <button className="export-button" onClick={() => handleWriteTags(analyzedTracks)}>
+                Write Tags to All Files
+              </button>
+              {tagStatus && <span>{tagStatus}</span>}
               <LibraryTable
                 tracks={analyzedTracks}
                 onTrackSelect={(track) => {
@@ -910,6 +942,15 @@ const App = () => {
                 }}>
                   Analyze Another
                 </button>
+                {(analysis || analysisSet) && (
+                  <button
+                    className="analyze-another-btn"
+                    onClick={() => handleWriteTags(analysisSet || [{ file: currentFile, analysis }])}
+                  >
+                    Write Tags to File{analysisSet ? 's' : ''}
+                  </button>
+                )}
+                {tagStatus && <span>{tagStatus}</span>}
               </div>
 
               {isAnalyzing ? (

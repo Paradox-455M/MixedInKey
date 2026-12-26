@@ -687,6 +687,27 @@ ipcMain.handle('export-analysis', async (event, { filePath, analysis, format }) 
   }
 });
 
+// Write analysis results into the audio files' tags (only on request: this modifies them)
+ipcMain.handle('write-tags', async (event, tracks) => {
+  const { pythonPath } = getPythonInterpreter();
+  const scriptPath = getAnalyzerScriptPath();
+  const writeOne = ({ filePath, analysis }) => new Promise((resolve) => {
+    const proc = spawn(pythonPath, [scriptPath, filePath, '--write-tags']);
+    let stderr = '';
+    proc.stderr.on('data', d => stderr += d.toString());
+    proc.stdout.resume();
+    proc.on('error', err => resolve({ filePath, ok: false, error: err.message }));
+    proc.on('close', code => resolve({ filePath, ok: code === 0, error: code === 0 ? null : stderr.slice(-500) }));
+    proc.stdin.end(JSON.stringify(analysis));
+  });
+
+  const results = [];
+  for (const track of tracks) {
+    results.push(await writeOne(track));
+  }
+  return results;
+});
+
 // Helper to run Python export script
 const runExportScript = async (format, args) => {
   const scriptPath = path.join(__dirname, '..', 'src', 'backend', 'export_manager.py');

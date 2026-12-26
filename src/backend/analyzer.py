@@ -79,6 +79,33 @@ except Exception:
     except Exception:
         _CuePipeline = None  # type: ignore
 
+# Bump when analysis results change, so cached results from older code are recomputed
+ANALYSIS_VERSION = 2
+
+
+def write_tags_to_file(file_path: str, analysis: Dict) -> Dict:
+    """Write key, BPM, energy and cues into the audio file's tags.
+
+    This changes the user's file, so it only runs when asked for.
+    """
+    try:
+        from tools.id3_tagger import ID3Tagger
+        energy = (analysis.get('energy_analysis') or {}).get('energy_level', 5)
+        return ID3Tagger().write_tags(
+            file_path=file_path,
+            key=analysis.get('key'),
+            bpm=float(analysis.get('bpm') or 0),
+            energy=int(energy),
+            camelot=analysis.get('key'),
+            cue_points=(analysis.get('cue_points') or [])[:8]
+        )
+    except ImportError:
+        return {"status": "skipped", "reason": "mutagen not installed"}
+    except Exception as e:
+        logger.warning(f"Failed to write tags: {e}")
+        return {"status": "error", "error": str(e)}
+
+
 class CacheManager:
     """Manages persistent caching of analysis results using SQLite for O(1) operations."""
     def __init__(self, cache_file=None):
@@ -153,6 +180,9 @@ class CacheManager:
             # Validate mtime matches (file hasn't changed)
             if abs(cached_mtime - current_mtime) < 0.001:  # Float comparison
                 analysis = json.loads(analysis_json)
+
+                if analysis.get('analysis_version') != ANALYSIS_VERSION:
+                    return None
 
                 # Reassemble waveform from binary BLOB if present
                 if waveform_blob and 'waveform_data' not in analysis:
@@ -290,8 +320,6 @@ class AudioAnalyzer:
         self.minor_profile = [6.33, 2.68, 3.69, 5.38, 2.60, 3.67, 2.58, 4.95, 2.63, 3.71, 3.28, 3.73]
         # Per-run feature cache (populated in analyze_audio)
         self._features = None
-        # AnalyzerStage turns this off to stop analyze_audio recursing into the pipeline
-        self.run_pipeline = True
 
     def load_audio(self, file_path):
         """Load audio with industry-standard preprocessing."""
@@ -816,11 +844,12 @@ class AudioAnalyzer:
         parts = best_key_mode.split('_')
         final_key = parts[0]
         final_mode = parts[1]
-        final_confidence = float(np.clip(best_confidence / (np.max(list(key_votes.values())) or 1.0), 0.0, 1.0))
+        # Share of the total vote that went to the winner: 1.0 only if every method agrees
+        final_confidence = float(np.clip(best_confidence / (sum(key_votes.values()) or 1.0), 0.0, 1.0))
         return final_key, final_mode, final_confidence
 
     def detect_bpm_rekordbox_algorithm(self, y, sr, features=None):
-        """Industry-standard BPM detection algorithm matching Mixed In Key/Rekordbox accuracy.
+        """Tempo from the tracked beats, falling back to a vote between estimators.
 
         Args:
             y: Audio time series
@@ -828,42 +857,58 @@ class AudioAnalyzer:
             features: Optional precomputed features dict from _precompute_features()
         """
         try:
-            # Use precomputed features if available
             if features is None:
                 features = self._features if self._features else {}
 
-            # Check if we have a precomputed tempo - use it directly if available
-            if features.get('tempo') is not None:
-                # Still run voting for accuracy, but weight precomputed tempo highly
-                precomputed_tempo = features['tempo']
-                bpm_results = [precomputed_tempo]
-            else:
-                bpm_results = []
+            beat_times = features.get('beat_times')
+            if beat_times is None:
+                _, beat_times = librosa.beat.beat_track(y=y, sr=sr, hop_length=512, units='time', trim=False)
 
-            # Algorithm 1: Enhanced onset-based detection
-            bpm1 = self._detect_bpm_onset_enhanced(y, sr, features)
-            bpm_results.append(bpm1)
+            bpm = self._bpm_from_beats(beat_times)
+            if bpm is None:
+                estimates = {
+                    'tempo': features.get('tempo'),
+                    'onset': self._detect_bpm_onset_enhanced(y, sr, features),
+                    'spectral': self._detect_bpm_spectral(y, sr, features),
+                    'percussive': self._detect_bpm_harmonic_percussive(y, sr, features),
+                    'autocorrelation': self._detect_bpm_autocorrelation(y, sr, features),
+                }
+                bpm = self._weighted_bpm_voting(estimates)
 
-            # Algorithm 2: Spectral-based detection
-            bpm2 = self._detect_bpm_spectral(y, sr, features)
-            bpm_results.append(bpm2)
-
-            # Algorithm 3: Harmonic-percussive BPM detection
-            bpm3 = self._detect_bpm_harmonic_percussive(y, sr, features)
-            bpm_results.append(bpm3)
-
-            # Algorithm 4: Multi-scale autocorrelation
-            bpm4 = self._detect_bpm_autocorrelation(y, sr, features)
-            bpm_results.append(bpm4)
-
-            # Weighted voting for final BPM
-            final_bpm = self._weighted_bpm_voting(bpm_results)
-
-            return int(round(final_bpm))
+            return round(float(bpm), 1)
 
         except Exception as e:
             logger.error(f"BPM detection failed: {str(e)}")
-            return 120
+            return 120.0
+
+    def _bpm_from_beats(self, beat_times) -> Optional[float]:
+        """Fit a line through the beat times; its slope is the beat period.
+
+        Single beat times are only accurate to one analysis frame, but the slope
+        over many beats is much finer. Returns None if there are too few beats.
+        """
+        times = np.asarray(beat_times if beat_times is not None else [], dtype=float)
+        if len(times) < 8:
+            return None
+        intervals = np.diff(times)
+        typical = np.median(intervals)
+        if typical <= 0:
+            return None
+        # Number each beat, so that a missed beat leaves a gap instead of bending the line
+        index = np.concatenate(([0], np.cumsum(np.maximum(np.round(intervals / typical), 1))))
+        period = np.polyfit(index, times, 1)[0]
+        if period <= 0:
+            return None
+        return self._fold_bpm(60.0 / period)
+
+    @staticmethod
+    def _fold_bpm(bpm: float) -> float:
+        """Move half- or double-time readings into the usual DJ range."""
+        if bpm < 70:
+            return bpm * 2
+        if bpm > 180:
+            return bpm / 2
+        return bpm
 
     def _detect_bpm_onset_enhanced(self, y, sr, features=None):
         """Enhanced onset-based BPM detection.
@@ -1070,97 +1115,30 @@ class AudioAnalyzer:
         else:
             return 120.0
 
-    def _weighted_bpm_voting(self, bpm_results):
-        """Robust BPM voting with half/double canonicalization and source priors.
+    def _weighted_bpm_voting(self, estimates: Dict[str, Optional[float]]) -> float:
+        """Vote between named tempo estimates, counting half and double readings.
 
-        Expects bpm_results in order: [onset_enhanced, spectral, percussive, autocorrelation].
-        Gives strongest weight to percussive (beat-based) estimate and tallies votes for
-        candidate BPMs and their half/double where plausible.
+        Weights are looked up by name, so adding or omitting an estimator cannot
+        shift another one's weight.
         """
-        if not bpm_results:
+        weights = {'tempo': 0.25, 'onset': 0.25, 'spectral': 0.15, 'percussive': 0.45, 'autocorrelation': 0.15}
+        votes = []
+        for name, bpm in estimates.items():
+            if not bpm or np.isnan(float(bpm)):
+                continue
+            for factor, boost in ((1.0, 1.0), (0.5, 0.6), (2.0, 0.6)):
+                candidate = float(bpm) * factor
+                if 60.0 <= candidate <= 200.0:
+                    votes.append((candidate, weights[name] * boost))
+        if not votes:
             return 120.0
 
-        # Guard against NaNs/zeros
-        bpm_results = [float(b) for b in bpm_results if b and not np.isnan(b)]
-        if not bpm_results:
-            return 120.0
+        def support(center: float) -> float:
+            return sum(w for c, w in votes if abs(c - center) <= 1.5)
 
-        # Source reliability weights aligned with append order
-        source_weights = [0.25, 0.15, 0.45, 0.15]
-
-        # Vote tally by integer BPM
-        tally: Dict[int, float] = {}
-
-        def add_vote(bpm_val: float, idx: int, boost: float = 1.0):
-            if 60.0 <= bpm_val <= 200.0:
-                key = int(round(bpm_val))
-                score = source_weights[min(idx, len(source_weights)-1)] * boost
-                tally[key] = tally.get(key, 0.0) + score
-
-        # Add original and plausible half/double candidates
-        for i, bpm in enumerate(bpm_results):
-            add_vote(bpm, i, 1.0)
-            add_vote(bpm * 0.5, i, 0.6)
-            add_vote(bpm * 2.0, i, 0.6)
-
-        if not tally:
-            return float(int(round(np.median(bpm_results))))
-
-        # Winner by highest accumulated score
-        best_bpm_int = max(tally.items(), key=lambda kv: kv[1])[0]
-
-        # Refine around the winner using weighted average of close candidates (±1.5 BPM)
-        close_vals = []
-        close_wts = []
-        for i, bpm in enumerate(bpm_results):
-            for mult, boost in ((1.0, 1.0), (0.5, 0.6), (2.0, 0.6)):
-                cand = bpm * mult
-                if 60.0 <= cand <= 200.0 and abs(cand - best_bpm_int) <= 1.5:
-                    close_vals.append(cand)
-                    close_wts.append(source_weights[min(i, len(source_weights)-1)] * boost)
-
-        final_bpm = float(best_bpm_int)
-        if close_vals:
-            try:
-                final_bpm = float(np.average(close_vals, weights=close_wts))
-            except Exception:
-                final_bpm = float(best_bpm_int)
-
-        # Conservative correction and snapping
-        final_bpm = self._correct_bpm_industry_standard(final_bpm)
-        return final_bpm
-
-    def _correct_bpm_industry_standard(self, bpm):
-        """Apply industry-standard BPM corrections."""
-        # Common BPM ranges and their corrections
-        if bpm < 70:
-            # Likely half-time, double it
-            corrected = bpm * 2
-            if 120 <= corrected <= 140:  # House music range
-                return corrected
-            elif 140 <= corrected <= 180:  # Techno/trance range
-                return corrected
-        
-        elif bpm > 180:
-            # Likely double-time, halve it
-            corrected = bpm / 2
-            if 80 <= corrected <= 100:  # Hip-hop range
-                return corrected
-            elif 120 <= corrected <= 140:  # House music range
-                return corrected
-        
-        # Snap to common BPM values (industry practice)
-        common_bpms = [90, 95, 100, 110, 115, 118, 120, 122, 124, 125, 126, 127, 128, 129,
-                       130, 131, 132, 133, 135, 138, 140, 145, 150]
-        
-        # Find closest common BPM
-        closest_bpm = min(common_bpms, key=lambda x: abs(x - bpm))
-        
-        # Only snap if very close (within 1.5 BPM)
-        if abs(bpm - closest_bpm) <= 1.5:
-            return closest_bpm
-        
-        return bpm
+        best = max(votes, key=lambda vote: (support(vote[0]), vote[1]))[0]
+        close = [(c, w) for c, w in votes if abs(c - best) <= 1.5]
+        return self._fold_bpm(float(np.average([c for c, _ in close], weights=[w for _, w in close])))
 
     def detect_genre_and_params(self, bpm: float, energy_data: dict, y: np.ndarray, sr: int):
         """
@@ -2754,7 +2732,7 @@ class AudioAnalyzer:
                 future_bpm = executor.submit(self.detect_bpm_rekordbox_algorithm, y, sr, None)
 
                 camelot_key, mode, key_conf = future_key.result()
-                bpm = int(round(future_bpm.result()))
+                bpm = future_bpm.result()
 
             elapsed = time.time() - start_time
             logger.info(f"Quick analysis completed in {elapsed:.2f}s")
@@ -2791,10 +2769,18 @@ class AudioAnalyzer:
             # Precompute shared features BEFORE pipeline for reuse across all stages
             # This eliminates duplicate HPSS, beat tracking, and spectral computations
             self._features = self._precompute_features(y, sr)
+            bpm = self.detect_bpm_rekordbox_algorithm(y, sr, self._features)
+            self._features['bpm'] = bpm  # the cue pipeline snaps to this tempo
+
+            # This analyzer's cues are found once, then fed to the pipeline and merged with its result
+            overall = self._analyze_energy_levels(y, sr, self._features)
+            genre, cue_params = self.detect_genre_and_params(bpm, overall, y, sr)
+            cue_points = self.detect_cue_points_rekordbox_algorithm(y, sr, duration, cue_params=cue_params)
+            self._features['cues'] = cue_points
             
             # --- Run Modular Cue Pipeline ---
             pipeline_result = {"cues": [], "beatgrid": [], "stages": {}}
-            if _CuePipeline is not None and self.run_pipeline:
+            if _CuePipeline is not None:
                 try:
                     pipeline = _CuePipeline()
                     # Pass audio buffer AND pre-computed features to pipeline stages
@@ -2825,14 +2811,12 @@ class AudioAnalyzer:
             # otherwise fall back to the legacy MFCC-based method
             pipeline_structure = pipeline_result.get("song_structure", [])
 
-            with concurrent.futures.ThreadPoolExecutor(max_workers=3) as executor:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as executor:
                 future_key = executor.submit(self.detect_key_rekordbox_algorithm, y, sr, self._features)
-                future_bpm = executor.submit(self.detect_bpm_rekordbox_algorithm, y, sr, self._features)
                 # Energy analysis now receives song_structure for structure-aligned profiling
                 future_energy = executor.submit(self._analyze_energy_levels, y, sr, self._features, pipeline_structure)
 
                 camelot_key, mode, key_conf = future_key.result()
-                bpm = int(round(future_bpm.result()))
                 energy_analysis = future_energy.result()
 
             # Use pipeline structure or fall back to legacy detection
@@ -2840,9 +2824,6 @@ class AudioAnalyzer:
                 song_structure = pipeline_structure
             else:
                 song_structure = self.detect_song_structure_rekordbox_algorithm(y, sr, duration)
-
-            # Determine genre and cue detection parameters
-            genre, cue_params = self.detect_genre_and_params(bpm, energy_analysis, y, sr)
 
             # --- Phrase Detection (8/16/32 bars) ---
             # Use beat grid from pipeline or compute from features
@@ -2866,16 +2847,6 @@ class AudioAnalyzer:
             # If pipeline already found intro/outro, prefer them
             pipeline_intro = any((str(c.get("type", "")).lower() == "intro") for c in pipeline_result.get("cues", []))
             pipeline_outro = any((str(c.get("type", "")).lower() == "outro") for c in pipeline_result.get("cues", []))
-            # Provide hints to internal detector (safe no-op if unused)
-            try:
-                if isinstance(cue_params, dict):
-                    cue_params = dict(cue_params)
-                    cue_params["skip_intro"] = bool(pipeline_intro)
-                    cue_params["skip_outro"] = bool(pipeline_outro)
-            except Exception:
-                pass
-            # Cue detection with params
-            cue_points = self.detect_cue_points_rekordbox_algorithm(y, sr, duration, cue_params=cue_params)
             # Drop analyzer intro/outro if pipeline provided them to avoid duplication
             try:
                 if pipeline_intro:
@@ -2984,26 +2955,7 @@ class AudioAnalyzer:
             except Exception as e:
                 analysis["mix_scorecard"] = {"error": str(e)}
 
-            # Auto-embed analysis results to file tags (ID3/MP4/FLAC)
-            try:
-                from tools.id3_tagger import ID3Tagger
-                tagger = ID3Tagger()
-                tag_result = tagger.write_tags(
-                    file_path=file_path,
-                    key=f"{camelot_key}",
-                    bpm=float(bpm),
-                    energy=int(energy_analysis.get('energy_level', 5)),
-                    camelot=camelot_key,
-                    cue_points=analysis.get('cue_points', [])[:8]
-                )
-                analysis["tags_written"] = tag_result
-                logger.info(f"Embedded tags to file: {tag_result}")
-            except ImportError:
-                analysis["tags_written"] = {"status": "skipped", "reason": "mutagen not installed"}
-            except Exception as e:
-                analysis["tags_written"] = {"status": "error", "error": str(e)}
-                logger.warning(f"Failed to write ID3 tags: {e}")
-
+            analysis['analysis_version'] = ANALYSIS_VERSION
             return analysis
 
         except Exception as e:
@@ -3107,10 +3059,6 @@ class AudioAnalyzer:
 
         # ========== MFCC ==========
         # Used by: structure detection, energy analysis
-        try:
-            feats['mfcc_512'] = librosa.feature.mfcc(y=y, sr=sr, n_mfcc=13, hop_length=512)
-        except Exception:
-            feats['mfcc_512'] = None
 
         # ========== Beat Tracking ==========
         # Used by: beat-synchronous key detection, cue detection, energy alignment
@@ -3415,11 +3363,12 @@ class AudioAnalyzer:
             sys.path.append(os.path.join(os.path.dirname(__file__), 'tools'))
             from energy_analysis import EnergyAnalyzer
             energy_analyzer = EnergyAnalyzer()
+            # Reuse the percussive signal from precompute: separating it is the slowest step
+            y_perc = (features or self._features or {}).get('y_perc')
+            if y_perc is not None and len(y_perc) != len(y):
+                y_perc = None
             # Pass song_structure for structure-aligned energy profiling
-            try:
-                return energy_analyzer.analyze_energy_level(y, sr, song_structure=song_structure)
-            except TypeError:
-                return energy_analyzer.analyze_energy_level(y, sr)
+            return energy_analyzer.analyze_energy_level(y, sr, song_structure=song_structure, y_percussive=y_perc)
         except Exception as e:
             logger.warning(f"Energy analysis failed: {str(e)}")
             return {
@@ -3602,6 +3551,8 @@ def main():
     parser.add_argument('--quick', action='store_true',
                         help='Quick mode: BPM/key only, ~5x faster (skips cue detection)')
 
+    parser.add_argument('--write-tags', action='store_true',
+                        help='Write the analysis given as JSON on stdin into the file tags')
     args = parser.parse_args()
 
     logger.info("Starting audio analyzer...")
@@ -3616,6 +3567,15 @@ def main():
         }))
         sys.exit(1)
 
+    if args.write_tags:
+        cache = CacheManager()
+        cached = cache.get(args.file_path)
+        result = write_tags_to_file(args.file_path, json.load(sys.stdin))
+        if cached and result.get('status') == 'success':
+            cache.set(args.file_path, cached)  # keep it valid for the new mtime
+        print(json.dumps(result))
+        sys.exit(0 if result.get('status') == 'success' else 2)
+
     try:
         logger.info("Initializing AudioAnalyzer...")
         analyzer = AudioAnalyzer()
@@ -3623,7 +3583,12 @@ def main():
         if args.quick:
             analysis = analyzer.analyze_quick(args.file_path)
         else:
-            analysis = analyzer.analyze_audio(args.file_path)
+            cache = CacheManager()
+            analysis = cache.get(args.file_path)
+            if analysis is None:
+                analysis = analyzer.analyze_audio(args.file_path)
+                if analysis:
+                    cache.set(args.file_path, analysis)
 
         if not analysis:
             logger.error("Analysis failed to produce a result")

@@ -35,6 +35,9 @@ contextBridge.exposeInMainWorld('electronAPI', {
     return ipcRenderer.invoke('select-audio-files');
   },
 
+  // Write analysis results into the audio files' tags
+  writeTags: (tracks) => ipcRenderer.invoke('write-tags', tracks),
+
   // Export functionality
   exportAnalysis: (data) => {
     console.log('[PRELOAD] exportAnalysis called');

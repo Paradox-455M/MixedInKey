@@ -54,7 +54,8 @@ class EnergyAnalyzer:
             'energy_oscillation': 'Alternate between high and low energy'
         }
 
-    def analyze_energy_level(self, y: np.ndarray, sr: int, song_structure: List[Dict] = None) -> Dict:
+    def analyze_energy_level(self, y: np.ndarray, sr: int, song_structure: List[Dict] = None,
+                             y_percussive: np.ndarray = None) -> Dict:
         """Analyze energy with perceptual loudness, LUFS, and robust normalization."""
         try:
             # Calculate various energy metrics (normalized 0-1)
@@ -62,7 +63,7 @@ class EnergyAnalyzer:
             loudness = self._calculate_perceptual_loudness(y, sr)
             lufs_loudness = self._calculate_lufs_loudness(y, sr)
             spectral_energy = self._calculate_spectral_energy(y, sr)
-            rhythmic_energy = self._calculate_rhythmic_energy(y, sr)
+            rhythmic_energy = self._calculate_rhythmic_energy(y, sr, y_percussive)
             dynamic_energy = self._calculate_dynamic_energy(y, sr)
 
             # Combine metrics for overall energy score (0-1)
@@ -77,7 +78,7 @@ class EnergyAnalyzer:
             energy_level = self._classify_energy_level(overall_energy)
 
             # Calculate energy profile over structural segments, normalized per track
-            energy_profile = self._calculate_energy_profile(y, sr, song_structure)
+            energy_profile = self._calculate_energy_profile(y, sr, song_structure, y_percussive)
             # Calculate continuous energy curve over entire track for line graph
             energy_curve = self._compute_energy_curve(y, sr)
             # Calculate LUFS time-series curve
@@ -279,11 +280,12 @@ class EnergyAnalyzer:
         except Exception:
             return 0.0
 
-    def _calculate_rhythmic_energy(self, y: np.ndarray, sr: int) -> float:
+    def _calculate_rhythmic_energy(self, y: np.ndarray, sr: int, y_percussive: np.ndarray = None) -> float:
         """Calculate rhythmic energy with beat emphasis."""
         try:
-            # Separate harmonic and percussive components
-            y_harmonic, y_percussive = librosa.effects.hpss(y, margin=8.0)
+            # Separate harmonic and percussive components, unless the caller already has
+            if y_percussive is None:
+                _, y_percussive = librosa.effects.hpss(y, margin=8.0)
             
             # Focus on percussive component for rhythm
             onset_env = librosa.onset.onset_strength(
@@ -366,7 +368,8 @@ class EnergyAnalyzer:
         else:
             return EnergyLevel.OVERDRIVE
 
-    def _calculate_energy_profile(self, y: np.ndarray, sr: int, song_structure: List[Dict] = None) -> List[Dict]:
+    def _calculate_energy_profile(self, y: np.ndarray, sr: int, song_structure: List[Dict] = None,
+                                  y_percussive: np.ndarray = None) -> List[Dict]:
         """Calculate energy profile over time with structural analysis and per-track normalization."""
         try:
             # Use provided song structure if available (from StructureStage), otherwise fallback
@@ -396,7 +399,8 @@ class EnergyAnalyzer:
                     rms_energy = self._calculate_rms_energy(segment_audio, sr)
                     loudness = self._calculate_perceptual_loudness(segment_audio, sr)
                     spectral_energy = self._calculate_spectral_energy(segment_audio, sr)
-                    rhythmic_energy = self._calculate_rhythmic_energy(segment_audio, sr)
+                    segment_percussive = None if y_percussive is None else y_percussive[start_sample:end_sample]
+                    rhythmic_energy = self._calculate_rhythmic_energy(segment_audio, sr, segment_percussive)
                     dynamic_energy = self._calculate_dynamic_energy(segment_audio, sr)
                     score_0_1 = self._combine_energy_metrics(rms_energy, spectral_energy, rhythmic_energy, dynamic_energy, loudness)
                     raw_scores.append(score_0_1)

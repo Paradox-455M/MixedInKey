@@ -6,7 +6,6 @@ import numpy as np
 from .autocue_stage import AutoCueStage
 from .aubio_stage import AubioStage
 from .pyaudio_stage import PyAudioStage
-from .analyzer_stage import AnalyzerStage
 from .chorus_hook_stage import ChorusHookStage
 from .bridge_energy_gap import BridgeEnergyGapStage
 from .hotcue_stage import HotCueStage
@@ -123,7 +122,7 @@ def _valid_time(t: Any, duration: Optional[float]) -> bool:
 class CuePipeline:
     """
     Master orchestrator that runs stages in this order:
-    raw audio → autocue_stage → aubio_stage → pyaudio_stage → analyzer_stage
+    raw audio → autocue_stage → aubio_stage → pyaudio_stage 
               → chorus_hook_stage → bridge_energy_gap → final merged cue set
     """
 
@@ -131,7 +130,6 @@ class CuePipeline:
         self.autocue = AutoCueStage()
         self.aubio = AubioStage()
         self.pyaudio = PyAudioStage()
-        self.analyzer = AnalyzerStage()
         self.chorus_hook = ChorusHookStage()
         self.bridge = BridgeEnergyGapStage()
         self.structure = StructureStage()
@@ -189,7 +187,6 @@ class CuePipeline:
         s_autocue = {"cues": []}
         s_aubio = {"beatgrid": [], "cues": []}
         s_pyaudio = {"cues": []}
-        s_analyzer = {"cues": [], "bpm": None}
         s_ch = {"cues": []}
         s_bridge = {"cues": []}
         s_structure = {"song_structure": []}
@@ -215,7 +212,6 @@ class CuePipeline:
             future_autocue = executor.submit(run_safely, "autocue_stage", self.autocue, file_path)
             future_aubio = executor.submit(run_safely, "aubio_stage", self.aubio, file_path, y=y, sr=sr, features=features)
             future_pyaudio = executor.submit(run_safely, "pyaudio_stage", self.pyaudio, file_path, y=y, sr=sr, features=features)
-            future_analyzer = executor.submit(run_safely, "analyzer_stage", self.analyzer, file_path) # analyzer handles itself
             future_ch = executor.submit(run_safely, "chorus_hook_stage", self.chorus_hook, file_path, y=y, sr=sr, features=features)
             future_bridge = executor.submit(run_safely, "bridge_energy_gap", self.bridge, file_path, y=y, sr=sr, features=features)
             future_structure = executor.submit(run_safely, "structure_stage", self.structure, file_path, y=y, sr=sr, features=features)
@@ -239,12 +235,6 @@ class CuePipeline:
             else:
                 s_pyaudio = res_pyaudio
 
-            res_analyzer = future_analyzer.result()
-            if isinstance(res_analyzer, str):
-                logs.append(res_analyzer)
-            else:
-                s_analyzer = res_analyzer
-
             res_ch = future_ch.result()
             if isinstance(res_ch, str):
                 logs.append(res_ch)
@@ -264,10 +254,12 @@ class CuePipeline:
                 s_structure = res_structure
 
         beatgrid: List[float] = s_aubio.get("beatgrid", []) or []
+        track_bpm = features.get("bpm")
+        s_analyzer = {"cues": features.get("cues") or [], "bpm": track_bpm}
 
         # Fallback: If aubio failed to produce a beatgrid, generate one from analyzer BPM
         if not beatgrid:
-            bpm = s_analyzer.get("bpm")
+            bpm = track_bpm
             if bpm and bpm > 0:
                  # Generate a simple grid starting at 0.0 (or first cue time)
                  beat_interval = 60.0 / float(bpm)
@@ -310,7 +302,7 @@ class CuePipeline:
         stage_cue_sets = [
             ("autocue", s_autocue.get("cues", [])),
             ("pyaudio", s_pyaudio.get("cues", [])),
-            ("analyzer", s_analyzer.get("cues", [])),
+            ("analyzer", s_analyzer["cues"]),
             ("chorus_hook", s_ch.get("cues", [])),
             ("bridge", s_bridge.get("cues", [])),
         ]
@@ -334,7 +326,7 @@ class CuePipeline:
             valid.append(c)
 
         # Minimal structure defaults
-        bpm = s_analyzer.get("bpm")
+        bpm = track_bpm
         bar_sec = 60.0 / float(bpm) * 4.0 if bpm and bpm > 0 else 8.0
         # find intro/outro candidates — use smart energy-based detection instead of 0.0s / duration-12s
         intro = next((c for c in valid if c["type"] == "intro"), None)
@@ -430,7 +422,7 @@ class CuePipeline:
                 
             if ctype in BAR_SNAP_TYPES:
                  # Snap to nearest bar (downbeat)
-                 bpm_val = s_analyzer.get("bpm") or 120.0
+                 bpm_val = track_bpm or 120.0
                  t_snapped = _nearest_bar(t, beatgrid, float(bpm_val))
                  if abs(t - t_snapped) < 2.0: # Only snap if fairly close (prevent huge jumps)
                      logs.append(f"snap-bar {ctype} {t:.2f} -> {t_snapped:.2f}")
