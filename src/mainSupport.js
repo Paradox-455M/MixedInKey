@@ -32,4 +32,17 @@ function createIdleTimeout(ms, onIdle) {
   };
 }
 
-module.exports = { backendScript, createIdleTimeout };
+/**
+ * Picks the Python interpreter: MIXEDIN_PYTHON, then the project venv, then the
+ * system. Nothing is installed while any of them already works. Requirements go
+ * into the override or venv; the system Python is only installed into when
+ * neither exists, as in a packaged app.
+ */
+function findPython({ override, venv, system, preflight, install }) {
+  const own = [override, ...venv].filter(Boolean);
+  const working = [...own, ...system].find(preflight);
+  if (working) return working;
+  return (own.length ? own : system).find(install) || null;
+}
+
+module.exports = { backendScript, createIdleTimeout, findPython };

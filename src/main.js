@@ -3,7 +3,7 @@ const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
 const { buildRekordboxXml } = require('./rekordboxXml');
-const { backendScript, createIdleTimeout } = require('./mainSupport');
+const { backendScript, createIdleTimeout, findPython } = require('./mainSupport');
 
 let mainWindow;
 
@@ -35,8 +35,6 @@ function getPythonInterpreter() {
       path.join(__dirname, '..', 'venv', 'bin', 'python3'),
       path.join(__dirname, '..', 'venv', 'bin', 'python')
     ];
-
-  const candidates = [envOverride, ...systemCandidates, ...venvCandidates].filter((p) => !!p);
 
   function getRequirementsPath() {
     const packaged = process.resourcesPath ? path.join(process.resourcesPath, 'requirements.txt') : null;
@@ -77,18 +75,23 @@ function getPythonInterpreter() {
     return false;
   }
 
-  for (const candidate of candidates) {
-    if (!candidate) continue;
-    const exists = candidate.includes(path.sep) ? fs.existsSync(candidate) : true;
-    if (!exists) continue;
-    if (preflightPython(candidate) || attemptInstallDependencies(candidate)) {
-      cachedPythonPath = candidate;
-      if (candidate.includes(`${path.sep}venv${path.sep}`)) {
-        cachedVenvBinPath = path.dirname(candidate);
-      }
-      console.log(`🐍 [MAIN] Cached Python interpreter: ${cachedPythonPath}`);
-      break;
+  // A path that is not there is dropped; a bare command name is left for the shell to find
+  const present = (p) => Boolean(p) && (!p.includes(path.sep) || fs.existsSync(p));
+
+  const found = findPython({
+    override: present(envOverride) ? envOverride : null,
+    venv: venvCandidates.filter(present),
+    system: systemCandidates.filter(present),
+    preflight: preflightPython,
+    install: attemptInstallDependencies,
+  });
+
+  if (found) {
+    cachedPythonPath = found;
+    if (found.includes(`${path.sep}venv${path.sep}`)) {
+      cachedVenvBinPath = path.dirname(found);
     }
+    console.log(`🐍 [MAIN] Cached Python interpreter: ${cachedPythonPath}`);
   }
 
   if (!cachedPythonPath) {

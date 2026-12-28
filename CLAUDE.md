@@ -49,7 +49,7 @@ Run it before and after any change to analysis. It works on temporary copies wit
 
 ### Environment variables
 
-- `MIXEDIN_PYTHON`: override the interpreter main.js discovers
+- `MIXEDIN_PYTHON`: override the interpreter main.js discovers (order: this, `venv/`, system; `findPython()` in `mainSupport.js`)
 - `ANALYSIS_TIMEOUT_MS` (180000), `QUICK_ANALYSIS_TIMEOUT_MS` (30000), `BATCH_ANALYSIS_TIMEOUT_MS` (600000; time without a progress message, not total)
 
 ## Architecture

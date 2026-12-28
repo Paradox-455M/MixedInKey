@@ -3,7 +3,7 @@ const assert = require('assert');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { backendScript, createIdleTimeout } = require('./src/mainSupport');
+const { backendScript, createIdleTimeout, findPython } = require('./src/mainSupport');
 
 const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
 const write = (...parts) => {
@@ -13,7 +13,41 @@ const write = (...parts) => {
   return file;
 };
 
+// Interpreters are named by path; `works` can run the analyzer, `installable` can after pip
+const lookup = ({ override, venv = [], works = [], installable = [] }) => {
+  const installs = [];
+  const found = findPython({
+    override,
+    venv,
+    system: ['python3'],
+    preflight: (p) => works.includes(p),
+    install: (p) => { installs.push(p); return installable.includes(p); },
+  });
+  return { found, installs };
+};
+
 const tests = {
+  project_venv_wins_over_system_python() {
+    const result = lookup({ venv: ['venv/python'], works: ['python3', 'venv/python'] });
+    assert.deepStrictEqual(result, { found: 'venv/python', installs: [] });
+  },
+  override_wins_over_venv() {
+    const result = lookup({ override: 'mine', venv: ['venv/python'], works: ['mine', 'venv/python'] });
+    assert.deepStrictEqual(result, { found: 'mine', installs: [] });
+  },
+  working_python_is_used_before_anything_is_installed() {
+    const result = lookup({ venv: ['venv/python'], works: ['python3'], installable: ['venv/python'] });
+    assert.deepStrictEqual(result, { found: 'python3', installs: [] });
+  },
+  system_python_is_left_alone_when_there_is_a_venv() {
+    const result = lookup({ venv: ['venv/python'], installable: ['python3', 'venv/python'] });
+    assert.deepStrictEqual(result, { found: 'venv/python', installs: ['venv/python'] });
+  },
+  without_a_venv_the_requirements_go_to_system_python() {
+    // A packaged app has no venv, so this is how a first run gets its packages
+    const result = lookup({ installable: ['python3'] });
+    assert.deepStrictEqual(result, { found: 'python3', installs: ['python3'] });
+  },
   packaged_app_uses_the_copy_python_can_read() {
     // Electron's fs sees inside app.asar, but Python cannot open files there
     const resources = fs.mkdtempSync(path.join(os.tmpdir(), 'res-'));
