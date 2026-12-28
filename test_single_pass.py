@@ -40,6 +40,7 @@ def test_one_pass_and_file_untouched():
             assert len(calls) == 1, f"track was analyzed {len(calls)} times"
             assert _digest(path) == before, "analysis modified the audio file"
             assert result['hotcues'], "no hot cues"
+            assert 0 <= result['beat_offset'] < 60.0 / result['grid_bpm'], "no beat grid"
             stage_cues = (result['pipeline']['stages'].get('analyzer') or {}).get('cues')
             assert stage_cues, "the analyzer's own cues never reached the cue pipeline"
             assert 'error' not in result['pipeline'], result['pipeline'].get('error')

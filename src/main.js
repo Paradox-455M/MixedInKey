@@ -2,6 +2,8 @@ const { app, BrowserWindow, ipcMain, dialog } = require('electron');
 const path = require('path');
 const { spawn, spawnSync } = require('child_process');
 const fs = require('fs');
+const { buildRekordboxXml } = require('./rekordboxXml');
+const { backendScript, createIdleTimeout } = require('./mainSupport');
 
 let mainWindow;
 
@@ -37,10 +39,10 @@ function getPythonInterpreter() {
   const candidates = [envOverride, ...systemCandidates, ...venvCandidates].filter((p) => !!p);
 
   function getRequirementsPath() {
-    const devReq = path.join(__dirname, '..', 'requirements.txt');
-    if (fs.existsSync(devReq)) return devReq;
     const packaged = process.resourcesPath ? path.join(process.resourcesPath, 'requirements.txt') : null;
     if (packaged && fs.existsSync(packaged)) return packaged;
+    const devReq = path.join(__dirname, '..', 'requirements.txt');
+    if (fs.existsSync(devReq)) return devReq;
     return null;
   }
 
@@ -96,136 +98,6 @@ function getPythonInterpreter() {
   return { pythonPath: cachedPythonPath, venvBinPath: cachedVenvBinPath };
 }
 
-/**
- * Resolves the analyzer script path (handles both dev and packaged app).
- */
-function getAnalyzerScriptPath() {
-  let scriptPath = path.join(__dirname, 'backend/analyzer.py');
-  if (!fs.existsSync(scriptPath)) {
-    const alt1 = path.join(process.resourcesPath || '', 'backend', 'analyzer.py');
-    if (fs.existsSync(alt1)) {
-      scriptPath = alt1;
-    } else {
-      const alt2 = path.join(__dirname, '..', 'src', 'backend', 'analyzer.py');
-      if (fs.existsSync(alt2)) scriptPath = alt2;
-    }
-  }
-  if (!fs.existsSync(scriptPath)) {
-    throw new Error(`Analyzer script not found: ${scriptPath}`);
-  }
-  return scriptPath;
-}
-
-function escapeXml(value) {
-  return String(value || '')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&apos;');
-}
-
-function filePathToUrl(filePath) {
-  const normalized = path.resolve(filePath).replace(/\\/g, '/');
-  return `file://localhost/${encodeURI(normalized)}`;
-}
-
-function buildRekordboxXml({ tracks, playlistName, includeCuePoints = false }) {
-  const entries = tracks.length;
-  const safeName = playlistName || 'Mixed In AI Set';
-  const lines = [];
-  lines.push('<?xml version="1.0" encoding="UTF-8"?>');
-  lines.push('<DJ_PLAYLISTS Version="1.0.0">');
-  lines.push('  <PRODUCT Name="rekordbox" Version="7.0.4" Company="AlphaTheta"/>');
-  lines.push(`  <COLLECTION Entries="${entries}">`);
-
-  // Hot cue colors for Rekordbox (RGB values)
-  const HOT_CUE_COLORS = [
-    '0xFF0000', // Red
-    '0xFF7700', // Orange
-    '0xFFFF00', // Yellow
-    '0x00FF00', // Green
-    '0x00FFFF', // Cyan
-    '0x0000FF', // Blue
-    '0x8800FF', // Purple
-    '0xFF00FF'  // Pink
-  ];
-
-  tracks.forEach((track, idx) => {
-    const trackId = idx + 1;
-    const location = filePathToUrl(track.path);
-    const bpm = track.bpm ? `AverageBpm="${Math.round(track.bpm)}"` : '';
-    const key = track.key ? `Tonality="${track.key}"` : '';
-
-    lines.push(`    <TRACK TrackID="${trackId}" Name="${escapeXml(track.name)}" ` +
-      `Artist="${escapeXml(track.artist || 'Unknown Artist')}" ` +
-      `Album="${escapeXml(track.album || 'Unknown Album')}" ` +
-      `Location="${escapeXml(location)}" ${bpm} ${key}>`);
-
-    let cueNum = 0;
-
-    // Add analysis cue points if available and requested
-    if (includeCuePoints && track.analysis && track.analysis.cue_points) {
-      track.analysis.cue_points.forEach((cue, cueIdx) => {
-        const cueName = escapeXml(cue.name || `Cue ${cueIdx + 1}`);
-        const cueTime = Math.round((cue.time || 0) * 1000); // Convert to milliseconds
-        const cueType = cue.type || 'CUE';
-        lines.push(`      <POSITION_MARK Name="${cueName}" Type="${cueType}" Start="${cueTime}" Num="${cueNum}" />`);
-        cueNum++;
-      });
-    }
-
-    // Add performance hot cues (from MixerPanel)
-    if (includeCuePoints && track.performanceCues && Array.isArray(track.performanceCues)) {
-      track.performanceCues.forEach((cue, cueIdx) => {
-        if (cue && cue.time !== undefined && cue.time !== null) {
-          const cueName = escapeXml(`Hot Cue ${cueIdx + 1}`);
-          const cueTime = Math.round(cue.time * 1000); // Convert to milliseconds
-          const cueColor = HOT_CUE_COLORS[cueIdx] || '0xFF0000';
-          lines.push(`      <POSITION_MARK Name="${cueName}" Type="0" Start="${cueTime}" Num="${cueNum}" Red="${parseInt(cueColor.slice(2, 4), 16)}" Green="${parseInt(cueColor.slice(4, 6), 16)}" Blue="${parseInt(cueColor.slice(6, 8), 16)}" />`);
-          cueNum++;
-        }
-      });
-    }
-
-    // Add performance loop if active
-    if (includeCuePoints && track.performanceLoop && track.performanceLoop.active &&
-        track.performanceLoop.start !== null && track.performanceLoop.end !== null) {
-      const loopStart = Math.round(track.performanceLoop.start * 1000);
-      const loopEnd = Math.round(track.performanceLoop.end * 1000);
-      const loopName = escapeXml(`${track.performanceLoop.size}-beat Loop`);
-      lines.push(`      <POSITION_MARK Name="${loopName}" Type="4" Start="${loopStart}" End="${loopEnd}" Num="${cueNum}" />`);
-      cueNum++;
-    }
-
-    // Add mix in/out points
-    if (track.mixInTime !== undefined && track.mixInTime !== null) {
-      const mixInMs = Math.round(track.mixInTime * 1000);
-      lines.push(`      <POSITION_MARK Name="Mix In" Type="CUE" Start="${mixInMs}" />`);
-    }
-    if (track.mixOutTime !== undefined && track.mixOutTime !== null) {
-      const mixOutMs = Math.round(track.mixOutTime * 1000);
-      lines.push(`      <POSITION_MARK Name="Mix Out" Type="CUE" Start="${mixOutMs}" />`);
-    }
-
-    lines.push('    </TRACK>');
-  });
-  lines.push('  </COLLECTION>');
-  lines.push('  <PLAYLISTS>');
-  lines.push('    <NODE Type="0" Name="ROOT" Count="1">');
-  lines.push(
-    `      <NODE Name="${escapeXml(safeName)}" Type="1" KeyType="0" Entries="${entries}">`
-  );
-  tracks.forEach((track, idx) => {
-    lines.push(`        <TRACK Key="${idx + 1}" />`);
-  });
-  lines.push('      </NODE>');
-  lines.push('    </NODE>');
-  lines.push('  </PLAYLISTS>');
-  lines.push('</DJ_PLAYLISTS>');
-  return lines.join('\n');
-}
-
 function createWindow() {
   mainWindow = new BrowserWindow({
     width: 1200,
@@ -274,7 +146,7 @@ ipcMain.handle('analyze-audio-file', async (event, filePath) => {
 
     // Use cached Python interpreter (avoids 200-500ms detection overhead per call)
     const { pythonPath, venvBinPath } = getPythonInterpreter();
-    const scriptPath = getAnalyzerScriptPath();
+    const scriptPath = backendScript('analyzer.py');
     console.log(`📜 [MAIN] Script path: ${scriptPath}`);
     console.log(`🐍 [MAIN] Using Python at: ${pythonPath}`);
 
@@ -381,7 +253,7 @@ ipcMain.handle('analyze-audio-file-quick', async (event, filePath) => {
 
     // Use cached Python interpreter (avoids 200-500ms detection overhead per call)
     const { pythonPath, venvBinPath } = getPythonInterpreter();
-    const scriptPath = getAnalyzerScriptPath();
+    const scriptPath = backendScript('analyzer.py');
 
     return new Promise((resolve, reject) => {
       console.log(`⚡ [MAIN] Spawning Python process with --quick flag`);
@@ -489,21 +361,7 @@ ipcMain.handle('analyze-audio-files-batch', async (event, filePaths) => {
     // Use cached Python interpreter (avoids 200-500ms detection overhead per call)
     const { pythonPath, venvBinPath } = getPythonInterpreter();
 
-    // Find batch analyzer script
-    let scriptPath = path.join(__dirname, 'backend', 'batch_analyzer.py');
-    if (!fs.existsSync(scriptPath)) {
-      const alt1 = path.join(process.resourcesPath || '', 'backend', 'batch_analyzer.py');
-      if (fs.existsSync(alt1)) {
-        scriptPath = alt1;
-      } else {
-        const alt2 = path.join(__dirname, '..', 'src', 'backend', 'batch_analyzer.py');
-        if (fs.existsSync(alt2)) scriptPath = alt2;
-      }
-    }
-
-    if (!fs.existsSync(scriptPath)) {
-      throw new Error(`Batch analyzer script not found: ${scriptPath}`);
-    }
+    const scriptPath = backendScript('batch_analyzer.py');
 
     return new Promise((resolve, reject) => {
       console.log(`🚀 [MAIN] Spawning Python batch process with ${filePaths.length} files`);
@@ -554,6 +412,7 @@ ipcMain.handle('analyze-audio-files-batch', async (event, filePaths) => {
             try {
               const progress = JSON.parse(trimmedLine);
               if (progress.type === 'progress') {
+                idleTimeout.touch();
                 progressUpdates.push(progress);
                 // Emit progress event to renderer
                 if (mainWindow && !mainWindow.isDestroyed()) {
@@ -574,14 +433,14 @@ ipcMain.handle('analyze-audio-files-batch', async (event, filePaths) => {
       });
 
       const timeoutMs = Number(process.env.BATCH_ANALYSIS_TIMEOUT_MS || 600000); // 10 minutes default
-      const timeoutId = setTimeout(() => {
-        console.log(`⏰ [MAIN] Batch analysis timeout after ${timeoutMs} ms`);
+      const idleTimeout = createIdleTimeout(timeoutMs, () => {
+        console.log(`⏰ [MAIN] Batch analysis made no progress for ${timeoutMs} ms`);
         try { pythonProcess.kill(); } catch (e) { }
-        reject(new Error(`Batch analysis timeout after ${timeoutMs} ms`));
-      }, timeoutMs);
+        reject(new Error(`Batch analysis made no progress for ${timeoutMs} ms. Finished tracks are cached, so running it again continues from there.`));
+      });
 
       pythonProcess.on('close', (code, signal) => {
-        clearTimeout(timeoutId);
+        idleTimeout.clear();
         // Efficiently concatenate buffers once at the end
         const result = Buffer.concat(resultChunks).toString('utf-8');
         const error = Buffer.concat(errorChunks).toString('utf-8');
@@ -690,7 +549,7 @@ ipcMain.handle('export-analysis', async (event, { filePath, analysis, format }) 
 // Write analysis results into the audio files' tags (only on request: this modifies them)
 ipcMain.handle('write-tags', async (event, tracks) => {
   const { pythonPath } = getPythonInterpreter();
-  const scriptPath = getAnalyzerScriptPath();
+  const scriptPath = backendScript('analyzer.py');
   const writeOne = ({ filePath, analysis }) => new Promise((resolve) => {
     const proc = spawn(pythonPath, [scriptPath, filePath, '--write-tags']);
     let stderr = '';
@@ -710,7 +569,7 @@ ipcMain.handle('write-tags', async (event, tracks) => {
 
 // Helper to run Python export script
 const runExportScript = async (format, args) => {
-  const scriptPath = path.join(__dirname, '..', 'src', 'backend', 'export_manager.py');
+  const scriptPath = backendScript('export_manager.py');
 
   // Use cached Python interpreter
   const { pythonPath } = getPythonInterpreter();
@@ -857,7 +716,7 @@ ipcMain.handle('export-set-plan-traktor', async (event, { tracks, playlistName }
 
 // Stem Separation
 ipcMain.handle('separate-stems', async (event, { filePath, model }) => {
-  const scriptPath = path.join(__dirname, '..', 'src', 'backend', 'stems', 'separator.py');
+  const scriptPath = backendScript('stems/separator.py');
   console.log(`[MAIN] Starting stem separation for ${filePath}`);
 
   // Use cached Python interpreter

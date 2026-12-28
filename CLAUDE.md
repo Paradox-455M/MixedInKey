@@ -26,6 +26,10 @@ venv/bin/python test_harmonic_mixing.py
 venv/bin/python test_batch_isolation.py
 venv/bin/python test_single_pass.py     # real analysis of a generated tone, ~1 min
 venv/bin/python test_bpm_key.py
+venv/bin/python test_traktor_export.py
+node test_rekordbox_xml.js
+node test_main_support.js
+npx electron test_library_store.js      # needs real browser storage
 venv/bin/python src/backend/tools/test_mix_scorecard.py
 venv/bin/python src/backend/test_analyzer.py    # generates a sine wave and analyzes it
 venv/bin/python test_stems_cli.py
@@ -46,7 +50,7 @@ Run it before and after any change to analysis. It works on temporary copies wit
 ### Environment variables
 
 - `MIXEDIN_PYTHON`: override the interpreter main.js discovers
-- `ANALYSIS_TIMEOUT_MS` (180000), `QUICK_ANALYSIS_TIMEOUT_MS` (30000), `BATCH_ANALYSIS_TIMEOUT_MS` (600000)
+- `ANALYSIS_TIMEOUT_MS` (180000), `QUICK_ANALYSIS_TIMEOUT_MS` (30000), `BATCH_ANALYSIS_TIMEOUT_MS` (600000; time without a progress message, not total)
 
 ## Architecture
 
@@ -56,8 +60,13 @@ React (src/renderer/) ⇄ window.electronAPI (src/preload.js) ⇄ src/main.js �
 
 - Python contract: **stdout is only the final JSON**; logs and batch progress (`{type:'progress', current, total, file}`) go to stderr. A stray `print` breaks parsing.
 - main.js sets thread-limit env vars (`OMP_NUM_THREADS=1` etc.) on analysis subprocesses to avoid native threading conflicts.
-- CLIs spawned by main.js: `analyzer.py <path> [--quick | --write-tags]`, `batch_analyzer.py <paths...>`, `export_manager.py <serato|traktor>`, `stems/separator.py` (Demucs). Rekordbox XML is the exception: built in JS inside main.js.
-- Packaging: `src/backend` is copied to `resources/backend` (`extraResources`). The analyzer scripts have fallback path resolution for this; the export and stems handlers build `../src/backend/...` paths, so check them in a packaged build.
+- CLIs spawned by main.js: `analyzer.py <path> [--quick | --write-tags]`, `batch_analyzer.py <paths...>`, `export_manager.py <serato|traktor>`, `stems/separator.py` (Demucs). Rekordbox XML is the exception: built in JS (`src/rekordboxXml.js`).
+- Packaging: `src/backend` is copied to `resources/backend` (`extraResources`). Always locate scripts with `backendScript()` (`src/mainSupport.js`): the copy inside `app.asar` passes `fs.existsSync` but Python cannot open it.
+
+### Exports
+
+- Rekordbox XML positions are seconds and `POSITION_MARK` types are numbers. The beat grid comes from `grid_bpm` / `beat_offset` in the analysis.
+- Traktor NML: cue positions are milliseconds, folders are written `/:a/:b/:`, and playlists refer to tracks by volume + folder + file.
 
 ### Analysis flow
 
@@ -77,7 +86,7 @@ React (src/renderer/) ⇄ window.electronAPI (src/preload.js) ⇄ src/main.js �
 ### Frontend
 
 - `App.jsx` (~60KB) holds nearly all state and switches `currentView` (`analyze`, `set-planner`, `library`, `dj-mix`, `settings`).
-- The library lives in localStorage (`analyzedTracks`, 2s debounced save plus save on unload). Hot cues and loops are stored separately by `cuePersistence.js`.
+- The library lives in IndexedDB (`libraryStore.js`, 500ms debounced save plus save on unload); an older localStorage copy is moved over on first load. Hot cues and loops are stored separately by `cuePersistence.js`.
 - Set planning weights are in `setPlanner.js` (key .55, energy target .2, energy delta .15, BPM .1).
 - Playback and effects go through `audioEngine.js` (Web Audio).
 - Several components in `src/renderer/` are not imported anywhere (e.g. `StemsPanel`, `EffectRack`, `MixerControls`, `StackedWaveformView`). Check a component is mounted before editing it.

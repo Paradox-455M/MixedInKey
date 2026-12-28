@@ -7,10 +7,42 @@ Generates Native Instruments Traktor collection files (.nml).
 import xml.dom.minidom
 import os
 import logging
+import re
 import time
+import uuid
 from typing import List, Dict, Any
 
 logger = logging.getLogger(__name__)
+
+
+def _startup_volume() -> str:
+    """Name of the macOS startup disk, which /Volumes links back to /."""
+    try:
+        for name in os.listdir('/Volumes'):
+            path = os.path.join('/Volumes', name)
+            if os.path.islink(path) and os.path.realpath(path) == '/':
+                return name
+    except OSError:
+        pass
+    return 'Macintosh HD'
+
+
+def traktor_location(file_path: str):
+    """Split a path into Traktor's (VOLUME, DIR, FILE).
+
+    Traktor keeps the volume apart and writes folders as /:one/:two/:
+    """
+    parts = [p for p in re.split(r'[\\/]', file_path) if p]
+    filename = parts.pop()
+    if parts and re.fullmatch(r'[A-Za-z]:', parts[0]):
+        volume = parts.pop(0)
+    elif len(parts) > 1 and parts[0] == 'Volumes':
+        volume = parts[1]
+        parts = parts[2:]
+    else:
+        volume = _startup_volume()
+    folder = ''.join(f'/:{p}' for p in parts) + '/:'
+    return volume, folder, filename
 
 class TraktorExporter:
     """Generate Traktor NML v19 files."""
@@ -58,8 +90,7 @@ class TraktorExporter:
         if not file_path:
             return None
             
-        filename = os.path.basename(file_path)
-        folder = os.path.dirname(file_path)
+        volume, folder, filename = traktor_location(file_path)
         
         # ENTRY
         entry = doc.createElement('ENTRY')
@@ -70,9 +101,9 @@ class TraktorExporter:
         
         # LOCATION
         location = doc.createElement('LOCATION')
-        location.setAttribute('DIR', folder.replace('/', ':') + ':') # Traktor volume format approx
+        location.setAttribute('DIR', folder)
         location.setAttribute('FILE', filename)
-        location.setAttribute('VOLUME', 'Macintosh HD') # Placeholder
+        location.setAttribute('VOLUME', volume)
         entry.appendChild(location)
         
         # INFO
@@ -104,6 +135,9 @@ class TraktorExporter:
             # Start in ms
             start_ms = float(cue.get('time', 0)) * 1000
             cue_node.setAttribute('START', str(start_ms))
+            cue_node.setAttribute('LEN', '0')
+            cue_node.setAttribute('REPEATS', '-1')
+            cue_node.setAttribute('HOTCUE', '-1')  # memory cue, not a pad
             
             entry.appendChild(cue_node)
             
@@ -146,40 +180,34 @@ class TraktorExporter:
         collection.setAttribute('ENTRIES', str(len(tracks)))
         nml.appendChild(collection)
         
-        # Create entries and track IDs
-        track_ids = []
-        for idx, track_data in enumerate(tracks):
+        # Create entries; playlists refer to them by volume + folder + file
+        track_keys = []
+        for track_data in tracks:
             entry = self._create_entry(doc, track_data)
             if entry:
-                track_id = idx + 1
-                track_ids.append(track_id)
+                track_keys.append(''.join(traktor_location(
+                    track_data.get('file_path') or track_data.get('path'))))
                 collection.appendChild(entry)
         
         # Playlists section
         playlists = doc.createElement('PLAYLISTS')
         nml.appendChild(playlists)
         
-        # Playlist node
-        playlist_node = doc.createElement('NODE')
-        playlist_node.setAttribute('TYPE', '0')
-        playlist_node.setAttribute('NAME', 'ROOT')
-        playlist_node.setAttribute('COUNT', '1')
-        playlists.appendChild(playlist_node)
-        
-        # Playlist
-        playlist = doc.createElement('NODE')
-        playlist.setAttribute('TYPE', '1')
-        playlist.setAttribute('NAME', playlist_name)
-        playlist.setAttribute('KEYTYPE', '0')
-        playlist.setAttribute('ENTRIES', str(len(track_ids)))
-        playlist_node.appendChild(playlist)
-        
+        def element(parent, tag, **attributes):
+            node = doc.createElement(tag)
+            for name, value in attributes.items():
+                node.setAttribute(name, str(value))
+            parent.appendChild(node)
+            return node
+
+        root = element(playlists, 'NODE', TYPE='FOLDER', NAME='$ROOT')
+        subnodes = element(root, 'SUBNODES', COUNT=1)
+        node = element(subnodes, 'NODE', TYPE='PLAYLIST', NAME=playlist_name)
+        playlist = element(node, 'PLAYLIST', ENTRIES=len(track_keys), TYPE='LIST', UUID=uuid.uuid4().hex)
+
         # Add tracks to playlist in order
-        for track_id in track_ids:
-            track_ref = doc.createElement('PRIMITIVE')
-            track_ref.setAttribute('KEY', str(track_id))
-            track_ref.setAttribute('TYPE', 'TRACK')
-            playlist.appendChild(track_ref)
+        for key in track_keys:
+            element(element(playlist, 'ENTRY'), 'PRIMARYKEY', TYPE='TRACK', KEY=key)
         
         # Write to file
         xml_str = doc.toprettyxml(indent="  ")

@@ -80,7 +80,7 @@ except Exception:
         _CuePipeline = None  # type: ignore
 
 # Bump when analysis results change, so cached results from older code are recomputed
-ANALYSIS_VERSION = 2
+ANALYSIS_VERSION = 3
 
 
 def write_tags_to_file(file_path: str, analysis: Dict) -> Dict:
@@ -881,11 +881,12 @@ class AudioAnalyzer:
             logger.error(f"BPM detection failed: {str(e)}")
             return 120.0
 
-    def _bpm_from_beats(self, beat_times) -> Optional[float]:
-        """Fit a line through the beat times; its slope is the beat period.
+    def _beat_grid(self, beat_times) -> Optional[Tuple[float, float]]:
+        """Fit a line through the beat times and return (bpm, first beat position).
 
         Single beat times are only accurate to one analysis frame, but the slope
-        over many beats is much finer. Returns None if there are too few beats.
+        over many beats is much finer. The position is the earliest point on the
+        fitted grid, in seconds. Returns None if there are too few beats.
         """
         times = np.asarray(beat_times if beat_times is not None else [], dtype=float)
         if len(times) < 8:
@@ -896,10 +897,16 @@ class AudioAnalyzer:
             return None
         # Number each beat, so that a missed beat leaves a gap instead of bending the line
         index = np.concatenate(([0], np.cumsum(np.maximum(np.round(intervals / typical), 1))))
-        period = np.polyfit(index, times, 1)[0]
+        period, intercept = np.polyfit(index, times, 1)
         if period <= 0:
             return None
-        return self._fold_bpm(60.0 / period)
+        bpm = self._fold_bpm(60.0 / period)
+        return float(bpm), float(intercept % (60.0 / bpm))
+
+    def _bpm_from_beats(self, beat_times) -> Optional[float]:
+        """Tempo of the line fitted through the beat times, or None."""
+        grid = self._beat_grid(beat_times)
+        return grid[0] if grid else None
 
     @staticmethod
     def _fold_bpm(bpm: float) -> float:
@@ -2771,6 +2778,7 @@ class AudioAnalyzer:
             self._features = self._precompute_features(y, sr)
             bpm = self.detect_bpm_rekordbox_algorithm(y, sr, self._features)
             self._features['bpm'] = bpm  # the cue pipeline snaps to this tempo
+            grid = self._beat_grid(self._features.get('beat_times'))
 
             # This analyzer's cues are found once, then fed to the pipeline and merged with its result
             overall = self._analyze_energy_levels(y, sr, self._features)
@@ -2880,6 +2888,9 @@ class AudioAnalyzer:
                 'key_mode': mode,
                 'key_confidence': float(key_conf),
                 'bpm': bpm,
+                # Beat grid for exports: unrounded tempo and the first beat, in seconds
+                'grid_bpm': round(grid[0], 2) if grid else None,
+                'beat_offset': round(grid[1], 3) if grid else None,
                 'cue_points': cue_points,
                 'song_structure': song_structure,
                 'structure': song_structure,  # alias for compatibility with tests/clients

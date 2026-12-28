@@ -28,6 +28,7 @@ import SetPlannerView from './SetPlannerView';
 import LibraryTable from './LibraryTable';
 import SettingsView from './SettingsView';
 import { buildSetPlan } from './setPlanner';
+import { loadLibrary, saveLibrary, clearLibrary } from './libraryStore';
 
 // Waveform Visualization Component - Optimized with Path2D batching, memoization, and RAF throttling
 const WaveformVisualization = React.memo(({ waveformData, cuePoints, currentTime, duration, onCueClick, getCueColor }) => {
@@ -230,8 +231,10 @@ const App = () => {
   const [analysisQuality, setAnalysisQuality] = useState('full'); // 'quick' | 'full'
   const [theme, setTheme] = useState('dark'); // 'dark' | 'light'
   const [tagStatus, setTagStatus] = useState('');
-  const localStorageSaveTimeoutRef = useRef(null);
-  const isInitialLoadRef = useRef(true);
+  const [libraryError, setLibraryError] = useState('');
+  const saveTimeoutRef = useRef(null);
+  // Nothing is saved until the stored library has been read, so it cannot be overwritten
+  const [libraryLoaded, setLibraryLoaded] = useState(false);
 
   // Load preferences from localStorage on mount
   useEffect(() => {
@@ -263,7 +266,7 @@ const App = () => {
   // Clear library handler
   const handleClearLibrary = useCallback(() => {
     setAnalyzedTracks([]);
-    localStorage.removeItem('analyzedTracks');
+    clearLibrary().catch((e) => setLibraryError(`Could not clear the library: ${e.message}`));
     console.log('[Settings] Library cache cleared');
   }, []);
 
@@ -279,7 +282,7 @@ const App = () => {
     setAnalysisProgress(null);
   };
 
-  // Store analyzed tracks in library (no immediate localStorage write)
+  // Store analyzed tracks in the library
   const addToLibrary = useCallback((file, analysisResult) => {
     if (!analysisResult) return;
 
@@ -308,7 +311,7 @@ const App = () => {
       // Add new track with empty metadata
       return [...prev, { ...trackEntry, rating: 0, notes: '', tags: [] }];
     });
-    // localStorage save is handled by debounced useEffect below
+    // Saving is handled by the debounced effect below
   }, []);
 
   // Update track metadata (rating, notes, tags)
@@ -333,65 +336,45 @@ const App = () => {
     updateTrackMetadata(trackId, { tags });
   }, [updateTrackMetadata]);
 
-  // Load tracks from localStorage on mount
+  // Load the library on mount
   useEffect(() => {
-    try {
-      const stored = JSON.parse(localStorage.getItem('analyzedTracks') || '[]');
-      setAnalyzedTracks(stored);
-      // Mark initial load as complete after a tick
-      setTimeout(() => {
-        isInitialLoadRef.current = false;
-      }, 0);
-    } catch (e) {
-      console.error('Failed to load tracks from localStorage:', e);
-      isInitialLoadRef.current = false;
-    }
+    loadLibrary()
+      .then((stored) => {
+        setLibraryLoaded(true);
+        // Keep anything analyzed while the library was still loading
+        setAnalyzedTracks((current) => {
+          const fresh = new Set(current.map((track) => track.file?.path));
+          return [...stored.filter((track) => !fresh.has(track.file?.path)), ...current];
+        });
+      })
+      .catch((e) => {
+        console.error('Failed to load the library:', e);
+        setLibraryError(`Could not load your library, so changes are not being saved: ${e.message}`);
+      });
   }, []);
 
-  // Debounced localStorage save - batches writes with 2 second delay
-  // Reduces JSON.stringify overhead from per-track to per-batch
+  const persistLibrary = useCallback((tracks) => {
+    if (!libraryLoaded) return;
+    saveLibrary(tracks)
+      .then(() => setLibraryError(''))
+      .catch((e) => {
+        console.error('Failed to save the library:', e);
+        setLibraryError(`Could not save your library: ${e.message}`);
+      });
+  }, [libraryLoaded]);
+
+  // Debounced save: one write per burst of changes
   useEffect(() => {
-    // Skip saving during initial load (we just loaded from localStorage)
-    if (isInitialLoadRef.current) return;
+    saveTimeoutRef.current = setTimeout(() => persistLibrary(analyzedTracks), 500);
+    return () => clearTimeout(saveTimeoutRef.current);
+  }, [analyzedTracks, persistLibrary]);
 
-    // Clear any pending save
-    if (localStorageSaveTimeoutRef.current) {
-      clearTimeout(localStorageSaveTimeoutRef.current);
-    }
-
-    // Schedule save after 2 seconds of inactivity
-    localStorageSaveTimeoutRef.current = setTimeout(() => {
-      try {
-        localStorage.setItem('analyzedTracks', JSON.stringify(analyzedTracks));
-        console.log(`[localStorage] Saved ${analyzedTracks.length} tracks`);
-      } catch (e) {
-        console.error('Failed to save tracks to localStorage:', e);
-      }
-    }, 2000);
-
-    // Cleanup on unmount
-    return () => {
-      if (localStorageSaveTimeoutRef.current) {
-        clearTimeout(localStorageSaveTimeoutRef.current);
-      }
-    };
-  }, [analyzedTracks]);
-
-  // Save immediately on page unload to prevent data loss
+  // Start a last save if the window closes inside the debounce delay
   useEffect(() => {
-    const handleBeforeUnload = () => {
-      if (!isInitialLoadRef.current && analyzedTracks.length > 0) {
-        try {
-          localStorage.setItem('analyzedTracks', JSON.stringify(analyzedTracks));
-        } catch (e) {
-          // Ignore errors during unload
-        }
-      }
-    };
-
+    const handleBeforeUnload = () => persistLibrary(analyzedTracks);
     window.addEventListener('beforeunload', handleBeforeUnload);
     return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [analyzedTracks]);
+  }, [analyzedTracks, persistLibrary]);
 
   const analyzeFiles = useCallback(async (files) => {
     if (!files || files.length === 0) return;
@@ -1488,6 +1471,7 @@ const App = () => {
     <div className="app">
       <Sidebar currentView={currentView} onViewChange={setCurrentView} />
       <main className="main-content app-with-sidebar">
+        {libraryError && <div className="error" role="alert">{libraryError}</div>}
         {renderView()}
       </main>
     </div>

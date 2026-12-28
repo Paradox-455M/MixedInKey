@@ -30,6 +30,23 @@ def test_bpm_survives_missed_beats():
     assert abs(found - 126.0) <= 0.1, f"detected {found}"
 
 
+def test_beat_grid_gives_tempo_and_first_beat():
+    for true, first in ((126.0, 0.2), (127.5, 0.05), (122.0, 0.4)):
+        bpm, offset = AudioAnalyzer()._beat_grid(_beats(true) + first)
+        assert abs(bpm - true) <= 0.02, f"{true} BPM gridded as {bpm}"
+        assert abs(offset - first) <= 0.015, f"first beat {first} found at {offset}"
+
+
+def test_beat_grid_starts_at_first_beat_position():
+    # Tracking that starts a few beats in still anchors the grid near the file start
+    bpm, offset = AudioAnalyzer()._beat_grid(_beats(120.0)[8:] + 0.1)
+    assert abs(offset - 0.1) <= 0.015, f"offset {offset}"
+
+
+def test_beat_grid_needs_enough_beats():
+    assert AudioAnalyzer()._beat_grid(_beats(126.0, count=5)) is None
+
+
 def test_bpm_vote_weights_follow_names():
     estimates = {'tempo': 140.0, 'spectral': 96.0, 'percussive': 118.0}
     assert AudioAnalyzer()._weighted_bpm_voting(estimates) == 118.0
